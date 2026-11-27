@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { CoreEngineInterface, Register } from 'claude-code'
 
-import type { Ac, AcSource, AgentId, Category, Collapsed, Layer, Question, Test, TestPlan, Ticket, WorkingAc } from '../types'
+import type { Ac, AcSource, AgentId, Category, Check, Collapsed, Layer, Question, Test, TestPlan, Ticket, Verify, WorkingAc } from '../types'
 
 const PANE = 'ticket-desk'
 
@@ -15,12 +15,23 @@ const workingAc = atom({ plugin: 'ticket-desk', key: 'workingAc' } as const, { s
 // Kept in the store too, so the choice carries over to new sessions.
 const autoSend = atom({ plugin: 'ticket-desk', key: 'autoSend' } as const, false, { shape: 'autosend-1' })
 // On: the panel's prompts ask Claude for a one-line reply, since the panel shows the details.
+// Tabs (one phase at a time) or one long page; kept in the store too.
+const tabbed = atom({ plugin: 'ticket-desk', key: 'tabbed' } as const, true, { shape: 'tabbed-1' })
+// The phase tab the person picked; null follows the current phase.
+const tab = atom({ plugin: 'ticket-desk', key: 'tab' } as const, null as 'gather' | 'plan' | 'build' | 'verify' | null, { shape: 'tab-1' })
 const shortReplies = atom({ plugin: 'ticket-desk', key: 'shortReplies' } as const, false, { shape: 'shortreplies-1' })
 // True while Start over is asking "are you sure?".
 const confirmingStartOver = atom({ plugin: 'ticket-desk', key: 'confirmingStartOver' } as const, false, { shape: 'confirm-1' })
 // Bumped after a text box is sent, so the box is drawn again empty.
 // What the person knows that the ticket doesn't say, one note per line.
 const notes = atom({ plugin: 'ticket-desk', key: 'notes' } as const, [] as string[], { shape: 'notes-1' })
+// Verify: each agreed AC's check result, and whether the person signed off.
+const EMPTY_VERIFY: Verify = { checks: [], signedOff: false }
+const verify = atom({ plugin: 'ticket-desk', key: 'verify' } as const, EMPTY_VERIFY, { shape: 'verify-1' })
+// A prompt /ticket wants sent: a command can't send one while it runs, so it goes when the turn ends.
+const pendingPrompt = atom({ plugin: 'ticket-desk', key: 'pendingPrompt' } as const, null as string | null, { shape: 'pending-1' })
+// True while a build that was running is paused, because its AC or plan was reopened.
+const buildPaused = atom({ plugin: 'ticket-desk', key: 'buildPaused' } as const, false, { shape: 'buildpaused-1' })
 // True while the (demo) build is running.
 const building = atom({ plugin: 'ticket-desk', key: 'building' } as const, false, { shape: 'building-1' })
 // The question whose answer box is open under it.
@@ -106,6 +117,9 @@ type Saved = {
   team: AgentId[]
   workingAc: WorkingAc
   notes?: string[]
+  verify?: Verify
+  building?: boolean
+  buildPaused?: boolean
   savedAt: string
 }
 const storeKey = (id: string) => `ticket:${id}`
@@ -121,17 +135,26 @@ const persist = async ($: Eng) => {
     team: await read($, team),
     workingAc: await read($, workingAc),
     notes: await read($, notes),
+    verify: await read($, verify),
+    building: await read($, building),
+    buildPaused: await read($, buildPaused),
     savedAt: new Date().toISOString(),
   }
   await $.store.set(storeKey(t.id), saved)
 }
 // update, then save the ticket. Every change to the person's work goes through these.
+const putVerify = ($: Eng, fn: (v: Verify) => Verify) => update($, verify, fn).then(() => persist($))
 const putNotes = ($: Eng, fn: (v: string[]) => string[]) => update($, notes, fn).then(() => persist($))
 const putTicket = ($: Eng, fn: (v: Ticket | null) => Ticket | null) => update($, ticket, fn).then(() => persist($))
-const putQuestions = ($: Eng, fn: (v: Question[]) => Question[]) => update($, questions, fn).then(() => persist($))
-const putTestPlan = ($: Eng, fn: (v: TestPlan) => TestPlan) => update($, testPlan, fn).then(() => persist($))
-const putTeam = ($: Eng, fn: (v: AgentId[]) => AgentId[]) => update($, team, fn).then(() => persist($))
-const putWorkingAc = ($: Eng, fn: (v: WorkingAc) => WorkingAc) => update($, workingAc, fn).then(() => persist($))
+// A sign-off in Verify holds only while nothing before it changes: questions, Working AC, plan and team.
+const unsign = ($: Eng) => update($, verify, v => (v.signedOff ? { ...v, signedOff: false } : v))
+const putQuestions = ($: Eng, fn: (v: Question[]) => Question[]) =>
+  update($, questions, fn).then(() => unsign($)).then(() => persist($))
+const putTestPlan = ($: Eng, fn: (v: TestPlan) => TestPlan) =>
+  update($, testPlan, fn).then(() => unsign($)).then(() => persist($))
+const putTeam = ($: Eng, fn: (v: AgentId[]) => AgentId[]) => update($, team, fn).then(() => unsign($)).then(() => persist($))
+const putWorkingAc = ($: Eng, fn: (v: WorkingAc) => WorkingAc) =>
+  update($, workingAc, fn).then(() => unsign($)).then(() => persist($))
 
 // The ticket's steps, in order. Each is done before the next can be approved.
 type Step = { id: 'questions' | 'workingAc' | 'testing' | 'team'; label: string }
@@ -396,6 +419,8 @@ export const register: Register = on => {
     if (typeof sendPref === 'boolean') await update($, autoSend, () => sendPref)
     const shortPref = await $.store.get('shortReplies')
     if (typeof shortPref === 'boolean') await update($, shortReplies, () => shortPref)
+    const tabbedPref = await $.store.get('tabbed')
+    if (typeof tabbedPref === 'boolean') await update($, tabbed, () => tabbedPref)
 
     const t = await read($, ticket)
     if (t) void $.ui.open({ id: PANE, title: paneTitle(t) })
@@ -409,6 +434,7 @@ export const register: Register = on => {
 
     // Save the ticket that was open before switching away from it.
     await persist($)
+    await update($, tab, () => null)
     await update($, collapsed, () => ({ ticket: false, notes: false, questions: false, workingAc: false, testing: false, team: false }))
 
     const saved = (await $.store.get(storeKey(id))) as Saved | undefined
@@ -419,14 +445,16 @@ export const register: Register = on => {
       await update($, team, () => saved.team ?? [])
       await update($, workingAc, () => saved.workingAc ?? { status: 'draft' as const, items: [] as Ac[] })
       await update($, notes, () => saved.notes ?? [])
+      await update($, verify, () => saved.verify ?? EMPTY_VERIFY)
+      await update($, building, () => saved.building ?? false)
+      await update($, buildPaused, () => saved.buildPaused ?? false)
       await $.ui.open({ id: PANE, title: `Ticket ${id}` })
-      void $.prompt.submit({
-        text:
+      await update($, pendingPrompt, () =>
           `I'm picking ticket ${id} back up; the panel restored where I left off. Read it again with the Azure ` +
           `DevOps MCP, or \`az boards work-item show --id ${id}\`, and call set_ticket with what it says now. If ` +
           `the description or acceptance criteria changed since the panel's copy, tell me what changed and suggest ` +
           `Working AC changes with update_working_ac. Then tell me in two lines where I left off.`,
-      })
+      )
       return { text: `Picking ticket ${id} back up.` }
     }
 
@@ -436,15 +464,28 @@ export const register: Register = on => {
     await update($, team, () => [] as AgentId[])
     await update($, workingAc, () => ({ status: 'draft' as const, items: [] as Ac[] }))
     await update($, notes, () => [] as string[])
+    await update($, verify, () => EMPTY_VERIFY)
+    await update($, building, () => false)
+    await update($, buildPaused, () => false)
     await $.ui.open({ id: PANE, title: `Ticket ${id}` })
-    void $.prompt.submit({
-      text:
+    await update($, pendingPrompt, () =>
         `Start work on ticket ${id}. Read it with the Azure DevOps MCP, or \`az boards work-item show --id ${id}\` ` +
         `if that isn't available. Then call set_ticket with its description and acceptance criteria, ` +
         `and give me a short summary. Don't list questions or start coding yet: I'll ask for questions from the panel.`,
-    })
+    )
 
     return { text: `Starting ticket ${id}.` }
+  })
+
+  // Sends what /ticket left waiting, once the turn the command started has ended.
+  on('turn.complete', async ($, e, next) => {
+    const result = await next(e)
+    const text = await read($, pendingPrompt)
+    if (text) {
+      await update($, pendingPrompt, () => null)
+      void $.prompt.submit({ text }).catch(() => undefined)
+    }
+    return result
   })
 
   on('tool.call', { tool: 'mcp__ticket-desk__set_ticket' }, async ($, e) => {
@@ -704,6 +745,14 @@ export const register: Register = on => {
     // (Answer, Edit, Add a test, Suggest a change) always wait in the message box.
     const autoSendOn = await read($, autoSend)
     const shortOn = await read($, shortReplies)
+    const tabsOn = await read($, tabbed)
+    const toggleTabs = async () => {
+      const next = !(await read($, tabbed))
+      await update($, tabbed, () => next)
+      await $.store.set('tabbed', next)
+    }
+    const picked = await read($, tab)
+    const pickTab = (id: Phase['id']) => update($, tab, () => id)
     const tail = (long = false) => (shortOn ? `\n\n${long ? SHORT_LONG : SHORT}` : '')
     // long: prompts whose reply is the answer itself (a spike, generating questions) get a few lines.
     const send = (p: { text: string }, long = false) => {
@@ -795,9 +844,17 @@ export const register: Register = on => {
           ? `Settle the ${open.length + toCheck.length} open question${open.length + toCheck.length === 1 ? '' : 's'} first (Answer, Confirm or Not needed).`
           : null
     const approveAc = () => putWorkingAc($, w => ({ ...w, status: 'approved' as const }))
+    const pauseBuild = async () => {
+      if (!(await read($, building))) return
+      await update($, building, () => false)
+      await update($, buildPaused, () => true)
+    }
+    // Reopening the Working AC also clears Verify: the checks were against the old AC.
     const reopenAc = async () => {
+      await pauseBuild()
       await putWorkingAc($, w => ({ ...w, status: 'draft' as const }))
       await putTestPlan($, p => ({ ...p, status: 'draft' as const }))
+      await putVerify($, () => EMPTY_VERIFY)
     }
     const draftAc = () =>
       send({
@@ -849,7 +906,10 @@ export const register: Register = on => {
         status: 'approved' as const,
         tests: p.tests.map(y => (y.status === 'proposed' ? { ...y, status: 'kept' as const } : y)),
       }))
-    const reopenPlan = () => putTestPlan($, p => ({ ...p, status: 'draft' as const }))
+    const reopenPlan = async () => {
+      await pauseBuild()
+      await putTestPlan($, p => ({ ...p, status: 'draft' as const }))
+    }
     const planBlocker = !wacApproved
       ? usingWorking
         ? 'Approve the Working AC first.'
@@ -886,6 +946,7 @@ export const register: Register = on => {
     // Answer opens a box under the question; pressing it again closes the box.
     const answeringN = await read($, answering)
     const answer = (q: Question) => update($, answering, n => (n === q.n ? null : q.n))
+    const answerHere = (q: Question) => update($, answering, n => (n === -q.n ? null : -q.n))
     const typedAnswer = (q: Question) => async (v: string) => {
       if (!v.trim()) return
       await update($, answering, () => null)
@@ -951,9 +1012,11 @@ export const register: Register = on => {
 
     // The demo build: each agent on the team asks its question, back in the Questions section.
     const isBuilding = await read($, building)
+    const paused = await read($, buildPaused)
     const agentQs = open.filter(q => q.from)
     const startBuild = async () => {
       await update($, building, () => true)
+      await update($, buildPaused, () => false)
       await putQuestions($, l => {
         let n = l.reduce((m, q) => Math.max(m, q.n), 0)
         const asked = AGENTS.filter(a => crew.includes(a.id) && !l.some(q => q.from === a.id))
@@ -963,9 +1026,91 @@ export const register: Register = on => {
         ]
       })
     }
-    const stopBuild = () => update($, building, () => false)
+    const stopBuild = async () => {
+      await update($, building, () => false)
+      await update($, buildPaused, () => false)
+      await persist($)
+    }
     const fine = (q: Question) =>
       putQuestions($, l => l.map(x => (x.n === q.n ? { ...x, status: 'answered' as const, answer: 'OK, go ahead' } : x)))
+
+    // Verify (demo): Run checks gives each agreed AC a result with evidence from the tests that
+    // cover it. The person accepts or rejects each one; an unmet AC goes back to the Builder,
+    // stays as a known gap, or becomes a question. Sign-off once every AC is settled.
+    const ver = await read($, verify)
+    const agreedAc = wac.items.filter(a => a.source !== 'removed' && !(a.pending && !a.before))
+    const checkOf = (n: number) => ver.checks.find(c => c.n === n)
+    const questionOpen = (c: Check) => c.questionN !== undefined && qs.some(q => q.n === c.questionN && (q.status === 'open' || q.status === 'found'))
+    const resolved = (c: Check | undefined) =>
+      !!c && c.accepted && (c.status === 'met' || c.outcome === 'gap' || (c.outcome === 'question' && !questionOpen(c)))
+    const buildDone = isBuilding && agentQs.length === 0
+    const checksBy = (covering: Test[]) =>
+      covering.some(x => x.layer === 'ui') && crew.includes('tester') ? '🧪 Tester' : crew.includes('reviewer') ? '👀 Reviewer' : '🛠️ Builder'
+    const runChecks = () =>
+      putVerify($, v => {
+        const last = agreedAc[agreedAc.length - 1]?.n
+        const checks = agreedAc.map((a): Check => {
+          const old = v.checks.find(c => c.n === a.n)
+          const covering = liveTests.filter(x => x.covers.includes(a.n))
+          if (old && old.status === 'fixing') {
+            return { ...old, status: 'met', accepted: false, evidence: [...old.evidence, '✓ Fixed by the Builder; its tests pass now'] }
+          }
+          if (old) return old
+          const fails = a.n === last
+          const evidence = covering.length
+            ? covering.map((x, i) =>
+                fails && i === covering.length - 1
+                  ? `✗ ${x.title}: failed in the demo run`
+                  : `✓ ${x.title}${x.layer === 'ui' ? ' (Playwright, screenshot saved)' : ''}`,
+              )
+            : ['No planned test covers this AC; checked by reading the code']
+          return { n: a.n, status: fails ? 'notmet' : 'met', evidence, by: checksBy(covering), accepted: false }
+        })
+        return { checks, signedOff: false }
+      })
+    const setCheck = (n: number, fn: (c: Check) => Check) =>
+      putVerify($, v => ({ ...v, checks: v.checks.map(c => (c.n === n ? fn(c) : c)) }))
+    const acceptCheck = (c: Check) => setCheck(c.n, x => ({ ...x, accepted: true }))
+    const rejectCheck = (c: Check) =>
+      setCheck(c.n, x => ({
+        ...x,
+        status: x.status === 'met' ? 'notmet' : 'met',
+        accepted: true,
+        by: '🙋 You',
+        evidence: [...x.evidence, x.status === 'met' ? 'You checked it: not met' : 'You checked it: met'],
+      }))
+    const sendToBuilder = (c: Check) => setCheck(c.n, x => ({ ...x, status: 'fixing', outcome: undefined }))
+    const knownGap = (c: Check) => setCheck(c.n, x => ({ ...x, outcome: 'gap' }))
+    const acQuestion = async (c: Check) => {
+      const a = agreedAc.find(x => x.n === c.n)
+      const n = qs.reduce((m, q) => Math.max(m, q.n), 0) + 1
+      await putQuestions($, l => [
+        ...l,
+        { n, status: 'open' as const, category: 'product' as const, text: `AC ${c.n} wasn't met: "${a?.text ?? ''}". Is the AC right, or should it change?` },
+      ])
+      await setCheck(c.n, x => ({ ...x, outcome: 'question', questionN: n }))
+    }
+    const signOff = () => putVerify($, v => ({ ...v, signedOff: true }))
+    const unsignOff = () => putVerify($, v => ({ ...v, signedOff: false }))
+    const unaccepted = ver.checks.filter(c => !c.accepted)
+    const undecided = ver.checks.filter(c => c.accepted && c.status === 'notmet' && !c.outcome)
+    const fixing = ver.checks.filter(c => c.status === 'fixing')
+    const allResolved = agreedAc.length > 0 && agreedAc.every(a => resolved(checkOf(a.n)))
+    const verifyNext = !buildDone
+      ? 'The build is running (demo).'
+      : ver.checks.length === 0
+        ? 'Run the checks.'
+        : unaccepted.length
+          ? `Accept or reject ${count(unaccepted.length, 'check result')}.`
+          : undecided.length
+            ? `Decide what to do about ${count(undecided.length, 'unmet AC')}.`
+            : fixing.length
+              ? "Re-run the checks once the Builder's fixes are in."
+              : !allResolved
+                ? 'Settle the questions Verify raised.'
+                : !ver.signedOff
+                  ? 'Sign off: verified, ready for PR.'
+                  : 'Ready for PR.'
 
     // Where the ticket stands: each step's state, and the one thing to do next.
     const stepDone: Record<Step['id'], boolean> = {
@@ -978,9 +1123,11 @@ export const register: Register = on => {
       gather: stepDone.questions,
       plan: wacApproved && approved,
       build: isBuilding && agentQs.length === 0,
-      verify: false,
+      verify: ver.signedOff,
     }
     const current = PHASES.find(ph => !phaseDone[ph.id])?.id
+    const shown: Phase['id'] = picked ?? current ?? 'verify'
+    const showPhase = (id: Phase['id']) => !tabsOn || shown === id
     const phaseHeader = (id: Phase['id']) => {
       const ph = PHASES.find(x => x.id === id)!
       const i = PHASES.indexOf(ph)
@@ -1023,8 +1170,11 @@ export const register: Register = on => {
                           : crew.length === 0
                             ? 'Line up the build team.'
                             : isBuilding
-                              ? 'The build is running (demo).'
-                              : 'Ready to build.'
+                              ? verifyNext
+                              : paused
+                                ? 'Resume the build.'
+                                : 'Ready to build.'
+    const readyToBuild = nextStep === 'Ready to build.' || nextStep === 'Resume the build.'
     const savedAt = t?.id ? ((await $.store.get(storeKey(t.id))) as Saved | undefined)?.savedAt : undefined
     const confirming = await read($, confirmingStartOver)
     const undoable = t?.id ? ((await $.store.get(undoKey(t.id))) as Saved | undefined) : undefined
@@ -1042,7 +1192,9 @@ export const register: Register = on => {
       await update($, team, () => [] as AgentId[])
       await update($, workingAc, () => ({ status: 'draft' as const, items: [] as Ac[] }))
       await update($, building, () => false)
+      await update($, buildPaused, () => false)
       await update($, notes, () => [] as string[])
+      await update($, verify, () => EMPTY_VERIFY)
       await persist($)
     }
     const undoStartOver = async () => {
@@ -1053,6 +1205,9 @@ export const register: Register = on => {
       await update($, team, () => undoable.team ?? [])
       await update($, workingAc, () => undoable.workingAc ?? { status: 'draft' as const, items: [] as Ac[] })
       await update($, notes, () => undoable.notes ?? [])
+      await update($, verify, () => undoable.verify ?? EMPTY_VERIFY)
+      await update($, building, () => undoable.building ?? false)
+      await update($, buildPaused, () => undoable.buildPaused ?? false)
       await persist($)
       await $.store.delete(undoKey(t.id))
     }
@@ -1088,6 +1243,81 @@ export const register: Register = on => {
       )
     }
 
+    // Needs you: everything waiting on the person, from any phase, with its buttons right here.
+    // Each section still holds the record; acting here changes it there.
+    const agentOf = (q: Question) => AGENTS.find(a => a.id === q.from)
+    const needRow = (key: string, tag: string, text: string, buttons: JSX.Element[], below?: JSX.Element | null) => (
+      <Box key={`nu-${key}`} flexDirection="column" gap={1}>
+        <Box flexDirection="row" alignItems="center" justifyContent="space-between" gap={2}>
+          <Box flexGrow={1} flexShrink={1}>
+            <Text><Text dimColor>{tag} · </Text>{text}</Text>
+          </Box>
+          <Box flexDirection="row" flexShrink={0} gap={1}>{buttons}</Box>
+        </Box>
+        {below ?? null}
+      </Box>
+    )
+    const needs: JSX.Element[] = [
+      ...(acChanges.length
+        ? [needRow('acchg', 'Ticket', `${count(acChanges.length, 'change')} to the ticket's AC in DevOps`, [
+            <Button key="nu-acchg-update" variant="primary" onPress={updateFromTicket}>Suggest changes</Button>,
+            <Button key="nu-acchg-done" onPress={clearAcChanges}>Handled</Button>,
+          ])]
+        : []),
+      ...toCheck.map(q =>
+        needRow(`found-${q.n}`, 'Claude found', `${q.text} → ${q.answer ?? ''}`, [
+          <Button key={`nu-ok-${q.n}`} variant="primary" onPress={() => setStatus(q, 'answered')}>Confirm</Button>,
+          <Button key={`nu-wrong-${q.n}`} onPress={() => wrong(q)}>That's wrong</Button>,
+        ]),
+      ),
+      ...[...open.filter(q => q.from && q.blocking), ...open.filter(q => !(q.from && q.blocking))].map(q =>
+        needRow(
+          `q-${q.n}`,
+          q.from ? `${agentOf(q)?.icon ?? ''} ${agentOf(q)?.label ?? q.from} asks${q.blocking ? ' (blocking)' : ''}` : 'Question',
+          q.text,
+          [
+            ...(q.from && !q.blocking ? [<Button key={`nu-fine-${q.n}`} variant="primary" onPress={() => fine(q)}>OK</Button>] : []),
+            <Button key={`nu-answer-${q.n}`} variant={q.from && !q.blocking ? 'secondary' : 'primary'} onPress={() => answerHere(q)}>Answer</Button>,
+            <Button key={`nu-skip-${q.n}`} dimColor onPress={() => setStatus(q, 'skipped')}>Not needed</Button>,
+          ],
+          answeringN === -q.n ? (
+            <Box flexDirection="column" width="100%">
+              <Input key={`nu-answer-input-${q.n}-${round}`} placeholder="Your answer…" submitLabel="Send" rows={3} autoFocus onSubmit={typedAnswer(q)} />
+            </Box>
+          ) : null,
+        ),
+      ),
+      ...wacPending.map(a =>
+        needRow(`ac-${a.n}`, 'Working AC', `${a.source === 'removed' ? 'Remove' : a.before ? 'Reword' : 'Add'} AC ${a.n}: ${a.text}`, [
+          <Button key={`nu-ac-ok-${a.n}`} variant="primary" onPress={() => acceptAc(a)}>Accept</Button>,
+          <Button key={`nu-ac-no-${a.n}`} onPress={() => rejectAc(a)}>Reject</Button>,
+        ]),
+      ),
+      ...plan.tests
+        .filter(x => x.status !== 'dropped' && staleWhy(x))
+        .map(x =>
+          needRow(`test-${x.n}`, 'Testing', `Test ${x.n}: ${x.title} · ${staleWhy(x) ?? ''}`, [
+            <Button key={`nu-fits-${x.n}`} variant="primary" onPress={() => setTest(x, 'kept')}>Still fits</Button>,
+            <Button key={`nu-drop-${x.n}`} dimColor onPress={() => setTest(x, 'dropped')}>Drop</Button>,
+          ]),
+        ),
+      ...unaccepted
+        .filter(c => c.status !== 'fixing')
+        .map(c =>
+          needRow(`check-${c.n}`, 'Verify', `AC ${c.n}: ${c.by} says ${c.status === 'met' ? 'met' : 'not met'}`, [
+            <Button key={`nu-check-ok-${c.n}`} variant="primary" onPress={() => acceptCheck(c)}>Accept</Button>,
+            <Button key={`nu-check-no-${c.n}`} onPress={() => rejectCheck(c)}>Reject</Button>,
+          ]),
+        ),
+      ...undecided.map(c =>
+        needRow(`unmet-${c.n}`, 'Verify', `AC ${c.n} isn't met`, [
+          <Button key={`nu-check-fix-${c.n}`} variant="primary" onPress={() => sendToBuilder(c)}>Send back</Button>,
+          <Button key={`nu-check-gap-${c.n}`} onPress={() => knownGap(c)}>Known gap</Button>,
+          <Button key={`nu-check-q-${c.n}`} onPress={() => acQuestion(c)}>AC is wrong</Button>,
+        ]),
+      ),
+    ]
+
     return (
       <Box flexDirection="column" gap={2} flexGrow={1} minHeight={e.viewport?.rows} padding={1}>
         <Box flexDirection="column">
@@ -1096,6 +1326,15 @@ export const register: Register = on => {
         </Box>
 
         <Box flexDirection="column" gap={1}>
+          {tabsOn ? (
+            <Box flexDirection="row" flexWrap="wrap" gap={1}>
+              {PHASES.map(ph => (
+                <Button key={`tab-${ph.id}`} variant={shown === ph.id ? 'primary' : 'secondary'} onPress={() => pickTab(ph.id)}>
+                  {`${phaseDone[ph.id] ? '✅' : current === ph.id ? '●' : '○'} ${ph.label}`}
+                </Button>
+              ))}
+            </Box>
+          ) : (
           <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
             {PHASES.map((ph, i) => (
               <Text
@@ -1108,7 +1347,14 @@ export const register: Register = on => {
               </Text>
             ))}
           </Box>
-          <Text bold color={nextStep === 'Ready to build.' ? 'success' : 'suggestion'}>Next: {nextStep}</Text>
+          )}
+          <Text bold color={readyToBuild || nextStep === 'Ready for PR.' ? 'success' : 'suggestion'}>Next: {nextStep}</Text>
+          {needs.length > 0 && (
+            <Box flexDirection="column" gap={1} borderStyle="round" paddingX={1}>
+              <Text bold color="warning">Needs you ({needs.length})</Text>
+              {needs}
+            </Box>
+          )}
           <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={2}>
             <Text dimColor>
               {savedAt
@@ -1119,6 +1365,7 @@ export const register: Register = on => {
               <Button key="auto-send" onPress={toggleAutoSend}>
                 {autoSendOn ? '⚡ Prompts send right away' : '✋ Prompts wait for Enter'}
               </Button>
+              <Button key="layout" onPress={toggleTabs}>{tabsOn ? '📑 Tabs' : '📜 One page'}</Button>
               <Button key="short-replies" onPress={toggleShort}>
                 {shortOn ? '🤐 Short replies' : '💬 Full replies'}
               </Button>
@@ -1148,6 +1395,8 @@ export const register: Register = on => {
           )}
         </Box>
 
+        {showPhase('gather') && (
+        <Box flexDirection="column" gap={2}>
         {phaseHeader('gather')}
         <Box flexDirection="row" justifyContent="space-between" alignItems="center">
           <Text size="heading" bold>Ticket</Text>
@@ -1363,6 +1612,10 @@ export const register: Register = on => {
         </Box>
         )}
 
+        </Box>
+        )}
+        {showPhase('plan') && (
+        <Box flexDirection="column" gap={2}>
         {phaseHeader('plan')}
         <Box flexDirection="row" justifyContent="space-between" alignItems="center">
           <Text size="heading" bold>
@@ -1608,6 +1861,10 @@ export const register: Register = on => {
           </Box>
         )}
 
+        </Box>
+        )}
+        {showPhase('build') && (
+        <Box flexDirection="column" gap={2}>
         {phaseHeader('build')}
         <Box flexDirection="row" justifyContent="space-between" alignItems="center">
           <Text size="heading" bold>Team{crew.length ? ` (${crew.length})` : ''}</Text>
@@ -1647,6 +1904,7 @@ export const register: Register = on => {
                       {isBuilding && !waiting ? (
                         asking ? <Text color="warning"> · waiting on your answer</Text> : <Text color="success"> · working</Text>
                       ) : null}
+                      {paused && !waiting ? <Text color="warning"> · paused</Text> : null}
                     </Text>
                   </Box>
                   <Box flexShrink={0}>
@@ -1673,36 +1931,100 @@ export const register: Register = on => {
               <Box flexDirection="row" alignItems="center" gap={1}>
                 {isBuilding ? (
                   <Button key="stop-build" onPress={stopBuild}>Stop build</Button>
-                ) : nextStep === 'Ready to build.' ? (
-                  <Button key="start-build" variant="primary" onPress={startBuild}>Start build</Button>
+                ) : readyToBuild ? (
+                  <Button key="start-build" variant="primary" onPress={startBuild}>{paused ? 'Resume build' : 'Start build'}</Button>
                 ) : null}
                 <Text dimColor>
                   {isBuilding
                     ? 'Demo: the agents ask their questions in Questions.'
-                    : nextStep === 'Ready to build.'
-                      ? 'Demo: no code is written.'
-                      : 'Finish the steps above first.'}
+                    : paused
+                      ? readyToBuild
+                        ? 'Paused while the plan was reopened. Resume when you are ready.'
+                        : 'Paused: approve the Working AC and plan again to resume.'
+                      : readyToBuild
+                        ? 'Demo: no code is written.'
+                        : 'Finish the steps above first.'}
                 </Text>
               </Box>
             )}
           </Box>
         )}
 
+        </Box>
+        )}
+        {showPhase('verify') && (
+        <Box flexDirection="column" gap={2}>
         {phaseHeader('verify')}
         <Box flexDirection="column" gap={1}>
           {!wacApproved ? (
             <Text dimColor>Approve the Working AC first: each agreed AC gets checked here.</Text>
           ) : (
-            wac.items
-              .filter(a => a.source !== 'removed' && !(a.pending && !a.before))
-              .map(a => (
-                <Text key={`verify-${a.n}`}>
-                  <Text dimColor>○</Text> {a.n}. {a.text} <Text dimColor>· not checked yet</Text>
-                </Text>
-              ))
+            agreedAc.map(a => {
+              const c = checkOf(a.n)
+              const icon = !c ? '○' : c.status === 'met' ? '✅' : c.status === 'fixing' ? '🔧' : '❌'
+              const state = !c
+                ? 'not checked yet'
+                : c.status === 'fixing'
+                  ? 'the Builder is fixing it'
+                  : !c.accepted
+                    ? `${c.by} says ${c.status === 'met' ? 'met' : 'not met'} · your call`
+                    : c.outcome === 'gap'
+                      ? 'not met · known gap, noted in the PR'
+                      : c.outcome === 'question'
+                        ? questionOpen(c) ? 'not met · waiting on the question in Questions' : 'not met · question settled'
+                        : `${c.status === 'met' ? 'met' : 'not met'} · checked by ${c.by}`
+              return (
+                <Box key={`verify-${a.n}`} flexDirection="column">
+                  <Box flexDirection="row" alignItems="center" justifyContent="space-between" gap={2}>
+                    <Box flexGrow={1} flexShrink={1}>
+                      <Text>
+                        {icon} {a.n}. {a.text}{' '}
+                        <Text dimColor={!c || c.accepted} color={c && !c.accepted ? 'suggestion' : undefined}>· {state}</Text>
+                      </Text>
+                    </Box>
+                    {c && !c.accepted && c.status !== 'fixing' ? (
+                      <Box flexDirection="row" flexShrink={0} gap={1}>
+                        <Button key={`check-ok-${a.n}`} variant="primary" onPress={() => acceptCheck(c)}>Accept</Button>
+                        <Button key={`check-no-${a.n}`} onPress={() => rejectCheck(c)}>Reject</Button>
+                      </Box>
+                    ) : null}
+                  </Box>
+                  {c?.evidence.map((line, i) => (
+                    <Text key={`evidence-${a.n}-${i}`} dimColor>     {line}</Text>
+                  ))}
+                  {c && c.accepted && c.status === 'notmet' && !c.outcome ? (
+                    <Box flexDirection="row" flexWrap="wrap" alignItems="center" gap={1}>
+                      <Text dimColor>     Not met:</Text>
+                      <Button key={`check-fix-${a.n}`} variant="primary" onPress={() => sendToBuilder(c)}>Send back to the Builder</Button>
+                      <Button key={`check-gap-${a.n}`} onPress={() => knownGap(c)}>Known gap</Button>
+                      <Button key={`check-q-${a.n}`} onPress={() => acQuestion(c)}>The AC is wrong</Button>
+                    </Box>
+                  ) : null}
+                </Box>
+              )
+            })
           )}
-          <Text dimColor>Demo: once the build runs, the Tester and Reviewer will check each AC here.</Text>
+          {wacApproved && !buildDone && (
+            <Text dimColor>Demo: once the build is running and its questions are answered, Run checks fills this in.</Text>
+          )}
+          {buildDone && !ver.signedOff && (ver.checks.length === 0 || fixing.length > 0) && (
+            <Box flexDirection="row" gap={1}>
+              <Button key="run-checks" variant="primary" onPress={runChecks}>{ver.checks.length ? 'Re-run checks' : 'Run checks'}</Button>
+              <Text dimColor>Demo: made-up results from the planned tests.</Text>
+            </Box>
+          )}
+          {allResolved && !ver.signedOff && (
+            <Button key="sign-off" variant="primary" onPress={signOff}>Verified, ready for PR</Button>
+          )}
+          {ver.signedOff && (
+            <Box flexDirection="row" alignItems="center" gap={1}>
+              <Text color="success" bold>✅ Verified, ready for PR</Text>
+              <Button key="unsign-off" dimColor onPress={unsignOff}>Reopen</Button>
+            </Box>
+          )}
         </Box>
+        </Box>
+        )}
       </Box>
     )
   })

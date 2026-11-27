@@ -1,6 +1,6 @@
 {
   "name": "ticket-desk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A panel that takes a ticket from questions to working AC, a testing plan and a build team",
   "types": "./types/index.d.ts"
 }

@@ -73,8 +73,31 @@ declare module 'claude-code' {
       answering: Shaped<number | null>
       // True while the (demo) build is running.
       building: Shaped<boolean>
+      // A build paused because its AC or plan was reopened.
+      buildPaused: Shaped<boolean>
+      // A prompt /ticket sends when the turn ends.
+      pendingPrompt: Shaped<string | null>
       // What the person knows that the ticket doesn't say.
       notes: Shaped<string[]>
+      // Verify: each agreed AC's check, and the sign-off.
+      verify: Shaped<Verify>
+      // Tabs or one page, and the phase tab picked (null follows the current phase).
+      tabbed: Shaped<boolean>
+      tab: Shaped<'gather' | 'plan' | 'build' | 'verify' | null>
     }
   }
 }
+
+// One agreed AC's check in Verify. accepted: the person agreed with (or overrode) the verdict.
+// outcome, for an unmet AC: a known gap, or a question in Questions (questionN).
+export type Check = {
+  n: number
+  status: 'met' | 'notmet' | 'fixing'
+  evidence: string[]
+  by: string
+  accepted: boolean
+  outcome?: 'gap' | 'question'
+  questionN?: number
+}
+
+export type Verify = { checks: Check[]; signedOff: boolean }
