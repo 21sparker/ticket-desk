@@ -1,0 +1,5 @@
+{
+  "name": "ticket-desk",
+  "owner": { "name": "21sparker" },
+  "plugins": [{ "name": "ticket-desk", "source": "./" }]
+}
